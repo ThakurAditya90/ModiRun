@@ -46,6 +46,7 @@
     box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.4);
   }
   .score-box span { color: #38b6ff; }
+  #tier { position:absolute; top:76px; left:50%; transform:translateX(-50%); color:#fff; font:700 12px Arial,sans-serif; letter-spacing:2px; text-shadow:0 2px 8px #000; pointer-events:none; white-space:nowrap; }
   .coin-box span { color: #ffde59; }
 
   /* Touch Direction Buttons */
@@ -132,6 +133,7 @@
   <div class="score-box">SCORE <span id="score">0</span></div>
   <div class="coin-box">🪙 <span id="coins">0</span></div>
 </div>
+<div id="tier">TRAFFIC LEVEL 1</div>
 
 <!-- Touch Directional Controls -->
 <div id="touch-controls">
@@ -147,7 +149,7 @@
 <div id="startScreen" class="overlay">
   <h1>THAKUR ADITYA</h1>
   <p>Sunset Realistic Runner</p>
-  <p style="color:#ffde59;"><b>Double-Tap / Double-Click screen for HOVERBOARD shield!</b></p>
+  <p style="color:#ffde59;"><b>Double-tap the same spot to activate HOVERBOARD!</b></p>
   <button id="startBtn" class="action-btn">START RUN</button>
 </div>
 
@@ -191,7 +193,14 @@ let isPlaying = false;
 let score = 0;
 let coins = 0;
 let speed = 0.42;
-let lastCoinSpawnTime = 0; // Timer for 1 coin every 2 seconds
+let nextSpeedScore = 100;
+const speedIncrease = 0.025;
+const maxSpeed = 0.75;
+let trafficLevel = 1;
+let lastCoinSpawnTime = 0;
+let lastTapX = 0, lastTapY = 0;
+let tapCandidate = false;
+let lastSpawnZ = -120;
 
 let obstacles = [];
 let coinObjects = [];
@@ -218,12 +227,16 @@ function init3D() {
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.2;
+  renderer.toneMappingExposure = 1.28;
+  renderer.outputEncoding = THREE.sRGBEncoding;
+  renderer.physicallyCorrectLights = true;
   container.appendChild(renderer.domElement);
 
   // Lighting Architecture (Sunset Warmth)
   const ambientLight = new THREE.AmbientLight(0x4a154b, 0.8);
   scene.add(ambientLight);
+  const skyLight = new THREE.HemisphereLight(0xb9dcff, 0x49301d, 1.15);
+  scene.add(skyLight);
 
   const sunLight = new THREE.DirectionalLight(0xff922b, 2.2);
   sunLight.position.set(20, 30, -50);
@@ -234,6 +247,9 @@ function init3D() {
   sunLight.shadow.camera.far = 150;
   sunLight.shadow.bias = -0.0005;
   scene.add(sunLight);
+  const fillLight = new THREE.DirectionalLight(0xffd6a1, 0.75);
+  fillLight.position.set(-18, 12, 20);
+  scene.add(fillLight);
 
   // Environment & Player Creation
   createRealisticEnvironment();
@@ -242,9 +258,9 @@ function init3D() {
   // Controls & Window Event Listeners
   window.addEventListener('resize', onWindowResize);
   window.addEventListener('keydown', handleKeyDown);
-  window.addEventListener('dblclick', activateHoverboard);
-  window.addEventListener('touchstart', handleTouchStart);
-  window.addEventListener('touchend', handleTouchEnd);
+  renderer.domElement.addEventListener('dblclick', handleMouseDoubleTap);
+  renderer.domElement.addEventListener('touchstart', handleTouchStart, { passive: true });
+  renderer.domElement.addEventListener('touchend', handleTouchEnd, { passive: true });
 
   setupButtonControls();
 }
@@ -308,6 +324,30 @@ function createRealisticEnvironment() {
     wall.receiveShadow = true;
     scene.add(wall);
   });
+
+
+  // Track-side light strips add depth and a brighter arcade-runner look.
+  [-5.85, 5.85].forEach(x => {
+    const strip = new THREE.Mesh(
+      new THREE.BoxGeometry(0.08, 0.08, 1000),
+      new THREE.MeshBasicMaterial({ color: 0xffc857 })
+    );
+    strip.position.set(x, 0.35, -400);
+    scene.add(strip);
+  });
+
+  // Distant station pillars create a stronger sense of speed and perspective.
+  for (let z = -25; z > -780; z -= 32) {
+    [-9, 9].forEach(x => {
+      const pillar = new THREE.Mesh(
+        new THREE.BoxGeometry(0.7, 8, 1.2),
+        new THREE.MeshStandardMaterial({ color: 0x59636e, metalness: 0.35, roughness: 0.65 })
+      );
+      pillar.position.set(x, 4, z);
+      pillar.castShadow = true;
+      scene.add(pillar);
+    });
+  }
 }
 
 function createHoverboard() {
@@ -498,6 +538,9 @@ function createCoin(zPos, lane) {
   const coinMat = new THREE.MeshStandardMaterial({ color: 0xffd700, metalness: 0.95, roughness: 0.1 });
   const coin = new THREE.Mesh(coinGeo, coinMat);
   coin.rotation.x = Math.PI / 2;
+  const halo = new THREE.Mesh(new THREE.TorusGeometry(0.78, 0.055, 8, 24), new THREE.MeshBasicMaterial({ color: 0xffe680 }));
+  halo.position.z = 0.02;
+  coin.add(halo);
   coin.position.set(laneX[lane], 1.2, zPos);
   coin.castShadow = true;
   scene.add(coin);
@@ -505,26 +548,78 @@ function createCoin(zPos, lane) {
 }
 
 // Spawning Logic Engine
+function createBarrier(zPos, lane, type = 'barrier') {
+  const group = new THREE.Group();
+  let mesh;
+  if (type === 'barrier') {
+    mesh = new THREE.Mesh(
+      new THREE.BoxGeometry(2.35, 1.05, 1.1),
+      new THREE.MeshStandardMaterial({ color: 0xff8c24, metalness: 0.18, roughness: 0.48 })
+    );
+    mesh.position.y = 0.55;
+    group.add(mesh);
+    const stripe = new THREE.Mesh(
+      new THREE.BoxGeometry(2.38, 0.22, 1.12),
+      new THREE.MeshStandardMaterial({ color: 0xf4f4f4, roughness: 0.55 })
+    );
+    stripe.position.y = 0.62;
+    group.add(stripe);
+  } else {
+    // Low overhead beam: the player must slide underneath it.
+    mesh = new THREE.Mesh(
+      new THREE.BoxGeometry(2.5, 0.55, 1.1),
+      new THREE.MeshStandardMaterial({ color: 0x2879c7, metalness: 0.35, roughness: 0.4 })
+    );
+    mesh.position.y = 2.25;
+    group.add(mesh);
+    [-1.05, 1.05].forEach(x => {
+      const leg = new THREE.Mesh(
+        new THREE.BoxGeometry(0.18, 2.1, 0.22),
+        new THREE.MeshStandardMaterial({ color: 0x303943, metalness: 0.5, roughness: 0.5 })
+      );
+      leg.position.set(x, 1.05, 0);
+      group.add(leg);
+    });
+  }
+  group.position.set(laneX[lane], 0, zPos);
+  group.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+  scene.add(group);
+  obstacles.push({ mesh: group, type, lane });
+}
+
 function spawnWorldObjects() {
-  // Train Traffic Spawning
-  if (Math.random() < 0.008) {
+  const displayedScore = Math.floor(score / 5);
+  trafficLevel = 1 + Math.floor(displayedScore / 200);
+  const tierEl = document.getElementById('tier');
+  if (tierEl) tierEl.textContent = `TRAFFIC LEVEL ${trafficLevel}`;
+
+  // Traffic becomes gradually denser every 200 points, with a safe cap.
+  const trafficChance = Math.min(0.008 + (trafficLevel - 1) * 0.0018, 0.025);
+  if (Math.random() < trafficChance) {
     const lane = Math.floor(Math.random() * 3);
-    const lastTrain = obstacles[obstacles.length - 1];
-    if (!lastTrain || lastTrain.mesh.position.z > -70) {
-      createTrain(-120, lane);
+    const lastObstacle = obstacles[obstacles.length - 1];
+    const enoughGap = !lastObstacle || lastObstacle.mesh.position.z > -38;
+    if (enoughGap) {
+      const roll = Math.random();
+      if (trafficLevel >= 2 && roll < 0.30) createBarrier(-120, lane, 'overhead');
+      else if (trafficLevel >= 2 && roll < 0.64) createBarrier(-120, lane, 'barrier');
+      else createTrain(-120, lane);
     }
   }
 
-  // EXACTLY 1 COIN EVERY 2 SECONDS (2000 ms)
+  // Coin streams become a little more common every 200 points.
+  const coinInterval = Math.max(2000 - (trafficLevel - 1) * 110, 950);
   const currentTime = Date.now();
-  if (currentTime - lastCoinSpawnTime >= 2000) {
+  if (currentTime - lastCoinSpawnTime >= coinInterval) {
     const lane = Math.floor(Math.random() * 3);
-    createCoin(-120, lane);
+    const count = Math.min(3 + Math.floor((trafficLevel - 1) / 2), 6);
+    for (let i = 0; i < count; i++) createCoin(-120 - i * 3.2, lane);
     lastCoinSpawnTime = currentTime;
   }
 
-  // Trees Spawning
-  if (Math.random() < 0.04) {
+  // Trees on both sides, with a few more as the run progresses.
+  const treeChance = Math.min(0.04 + (trafficLevel - 1) * 0.002, 0.065);
+  if (Math.random() < treeChance) {
     const side = Math.random() < 0.5 ? -10 : 10;
     createTree(-120, side);
   }
@@ -540,20 +635,38 @@ function handleKeyDown(e) {
   if ((key === 'arrowdown' || key === 's') && !isSliding) { isSliding = true; slideTimer = 30; playerBody.scale.set(1, 0.5, 1); }
 }
 
-// Touch Gestures & Double-Tap Hoverboard
+// Hoverboard requires two taps at nearly the same screen position.
 function handleTouchStart(e) {
+  if (!isPlaying || !e.touches || !e.touches.length) return;
   touchStartX = e.touches[0].clientX;
   touchStartY = e.touches[0].clientY;
-  const currentTime = new Date().getTime();
-  if (currentTime - lastTapTime < 300) activateHoverboard();
-  lastTapTime = currentTime;
+  tapCandidate = true;
 }
 
 function handleTouchEnd(e) {
-  if (!isPlaying) return;
-  const diffX = e.changedTouches[0].clientX - touchStartX;
-  const diffY = e.changedTouches[0].clientY - touchStartY;
+  if (!e.changedTouches || !e.changedTouches.length) return;
+  const touch = e.changedTouches[0];
+  const diffX = touch.clientX - touchStartX;
+  const diffY = touch.clientY - touchStartY;
+  const isTap = Math.abs(diffX) < 18 && Math.abs(diffY) < 18;
+  const now = Date.now();
 
+  if (isTap) {
+    const sameSpot = Math.hypot(touch.clientX - lastTapX, touch.clientY - lastTapY) < 42;
+    if (now - lastTapTime < 330 && sameSpot) {
+      activateHoverboard();
+      lastTapTime = 0;
+      tapCandidate = false;
+      return;
+    }
+    lastTapTime = now;
+    lastTapX = touch.clientX;
+    lastTapY = touch.clientY;
+    return;
+  }
+
+  lastTapTime = 0;
+  if (!isPlaying) return;
   if (Math.abs(diffX) > Math.abs(diffY)) {
     if (diffX > 30 && activeLane < 2) activeLane++;
     else if (diffX < -30 && activeLane > 0) activeLane--;
@@ -563,11 +676,20 @@ function handleTouchEnd(e) {
   }
 }
 
+function handleMouseDoubleTap(e) {
+  if (!isPlaying) return;
+  const now = Date.now();
+  const sameSpot = Math.hypot(e.clientX - lastTapX, e.clientY - lastTapY) < 42;
+  if (now - lastTapTime < 350 && sameSpot) activateHoverboard();
+  lastTapTime = now;
+  lastTapX = e.clientX;
+  lastTapY = e.clientY;
+}
 // Hoverboard Activation (5.3s Shield)
 function activateHoverboard() {
   if (!isPlaying || isHovering) return;
   isHovering = true;
-  hoverTimer = 320; // 320 frames / 60 FPS = 5.33 seconds
+  hoverTimer = 420; // about 7 seconds at 60 FPS
   hoverboard.visible = true;
   playerBody.position.y = 1.9;
   hoverboardSound.currentTime = 0;
@@ -578,13 +700,11 @@ function activateHoverboard() {
 function update() {
   if (!isPlaying) return;
 
-  // Smooth Horizontal Lane Movement
+  // Smooth lane movement with a Subway-Surfers-style side-follow camera.
   player.position.x += (laneX[activeLane] - player.position.x) * 0.25;
-
-  // Subway Surfers-style side-follow camera: keep the runner near screen center
-  // while the track and scenery visibly slide sideways around the player.
-  camera.position.x += (player.position.x - camera.position.x) * 0.12;
-  camera.lookAt(camera.position.x, 1.8, 0);
+  const cameraTargetX = player.position.x * 0.62;
+  camera.position.x += (cameraTargetX - camera.position.x) * 0.10;
+  camera.lookAt(camera.position.x * 0.45, 1.45, -12);
 
   // Running Gait Animation & Subtle Camera Movement
   if (!isJumping && !isSliding) {
@@ -609,11 +729,28 @@ function update() {
     if (slideTimer <= 0) { isSliding = false; playerBody.scale.set(1, 1, 1); }
   }
 
-  // Hoverboard Duration & Wobble
+  // Hoverboard surfing pose: board tilts and the runner waves both arms.
   if (isHovering) {
     hoverTimer--;
-    hoverboard.rotation.z = Math.sin(Date.now() * 0.01) * 0.15;
-    if (hoverTimer <= 0) { isHovering = false; hoverboard.visible = false; playerBody.position.y = 1.6; }
+    const waveTime = Date.now() * 0.012;
+    hoverboard.rotation.z = Math.sin(waveTime) * 0.12;
+    hoverboard.rotation.x = Math.sin(waveTime * 0.7) * 0.045;
+    hoverboard.position.y = -0.72 + Math.sin(waveTime * 1.6) * 0.07;
+    leftArm.rotation.z = 0.95 + Math.sin(waveTime * 2.2) * 0.38;
+    rightArm.rotation.z = -0.95 - Math.sin(waveTime * 2.2 + 1.2) * 0.38;
+    leftLeg.rotation.x = 0.18 + Math.sin(waveTime) * 0.12;
+    rightLeg.rotation.x = -0.18 - Math.sin(waveTime) * 0.12;
+    player.rotation.z = Math.sin(waveTime) * 0.035;
+    if (hoverTimer <= 0) {
+      isHovering = false;
+      hoverboard.visible = false;
+      hoverboard.rotation.set(0, 0, 0);
+      hoverboard.position.y = -0.85;
+      player.rotation.z = 0;
+      playerBody.position.y = 1.55;
+    }
+  } else {
+    player.rotation.z += (0 - player.rotation.z) * 0.15;
   }
 
   // Obstacle Collision Detection
@@ -622,13 +759,18 @@ function update() {
     obs.mesh.position.z += speed;
 
     if (Math.abs(obs.mesh.position.z - player.position.z) < 2.5 && obs.lane === activeLane) {
-      if (player.position.y < 2.5) {
+      const safelyJumped = player.position.y > 1.15;
+      const safelySliding = isSliding && obs.type === 'overhead';
+      if (!safelyJumped && !safelySliding) {
         if (isHovering) {
-          // Hoverboard acts as shield
+          // A hoverboard absorbs one collision, then disappears.
           isHovering = false;
           hoverTimer = 0;
           hoverboard.visible = false;
-          playerBody.position.y = 1.6;
+          hoverboard.rotation.set(0, 0, 0);
+          hoverboard.position.y = -0.85;
+          player.rotation.z = 0;
+          playerBody.position.y = 1.55;
           scene.remove(obs.mesh);
           obstacles.splice(i, 1);
           continue;
@@ -670,9 +812,9 @@ function update() {
   const displayedScore = Math.floor(score / 5);
   document.getElementById('score').textContent = displayedScore;
 
-  // Small, progressive speed increases every 100 displayed points.
-  if (displayedScore >= nextSpeedScore) {
-    speed = Math.min(speed + 0.025, 0.75);
+  // A small speed increase every 100 points, capped for playability.
+  while (displayedScore >= nextSpeedScore) {
+    speed = Math.min(speed + speedIncrease, maxSpeed);
     nextSpeedScore += 100;
   }
 
@@ -698,8 +840,22 @@ function resetGame() {
   playerBody.position.y = 1.6;
   playerBody.scale.set(1, 1, 1);
 
-  score = 0; coins = 0; speed = 0.42; nextSpeedScore = 100;
-  camera.position.x = 0; camera.lookAt(0, 1.8, 0);
+  score = 0; coins = 0; speed = 0.42;
+  nextSpeedScore = 100;
+  trafficLevel = 1;
+  lastCoinSpawnTime = 0;
+  lastTapTime = 0;
+  camera.position.x = 0;
+  camera.position.y = 5;
+  camera.lookAt(0, 1.45, -12);
+  leftArm.rotation.set(0, 0, 0);
+  rightArm.rotation.set(0, 0, 0);
+  leftLeg.rotation.set(0, 0, 0);
+  rightLeg.rotation.set(0, 0, 0);
+  player.rotation.set(0, 0, 0);
+  hoverboard.rotation.set(0, 0, 0);
+  hoverboard.position.y = -0.85;
+  document.getElementById('tier').textContent = 'TRAFFIC LEVEL 1';
   document.getElementById('score').textContent = "0";
   document.getElementById('coins').textContent = "0";
 }
@@ -752,8 +908,3 @@ animate();
 </script>
 </body>
 </html>
-```[cite: 1]
-
-### Quick Note Before Running
-* **Missing `let nextSpeedScore`:** In `update()`, `nextSpeedScore` is checked before `resetGame()` is first called, so declaring `let nextSpeedScore = 100;` near your other `let` variables avoids a `ReferenceError` on the first run[cite: 1].
-* **Audio files:** Keep `crash.mp3`, `coin.mp3`, `Hoverboard.mp3`, `background1.mp3`, and `background2.mp3` in the same folder as the HTML file (and serve over a local server if your browser blocks local file audio)[cite: 1].
